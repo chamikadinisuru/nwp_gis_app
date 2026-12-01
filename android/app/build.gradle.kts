@@ -19,12 +19,10 @@ configure<ApplicationExtension> {
 
     defaultConfig {
         applicationId = "com.example.nwp_gis_app"
-        // Explicitly pinned as a fixed number (NOT flutter.minSdkVersion)
-        // so this always covers Android 8.1 (API 27, e.g. this Oppo phone)
-        // and older devices with margin, regardless of what the locally
-        // installed Flutter SDK's own default minSdk changes to later.
-        minSdk = flutter.minSdkVersion
-        targetSdk = 34
+        // Minimum SDK set to API 29 (Android 10.0) so the app supports Android 10 and above
+        minSdk = 29
+        // Target SDK set to API 35 (Android 15) to support the latest Android versions
+        targetSdk = 35
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }

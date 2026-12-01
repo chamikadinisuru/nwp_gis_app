@@ -59,14 +59,48 @@ List<RoadModel> _findNearbyRoadsSync(_NearbyRoadsArgs args) {
   }
   if (samples.isEmpty) samples.add(trackPoints.last);
 
+  // Fast bounding box filtering: calculate overall bounding box of track samples.
+  // 1 degree latitude ~ 111,000m, 1 deg longitude at Sri Lanka latitude ~ 110,000m.
+  final double deltaLat = (radiusMeters + 20) / 110000.0;
+  final double deltaLng = (radiusMeters + 20) / 105000.0;
+
+  double trackMinLat = double.infinity;
+  double trackMaxLat = -double.infinity;
+  double trackMinLng = double.infinity;
+  double trackMaxLng = -double.infinity;
+
+  for (final s in samples) {
+    if (s.latitude < trackMinLat) trackMinLat = s.latitude;
+    if (s.latitude > trackMaxLat) trackMaxLat = s.latitude;
+    if (s.longitude < trackMinLng) trackMinLng = s.longitude;
+    if (s.longitude > trackMaxLng) trackMaxLng = s.longitude;
+  }
+
+  final searchMinLat = trackMinLat - deltaLat;
+  final searchMaxLat = trackMaxLat + deltaLat;
+  final searchMinLng = trackMinLng - deltaLng;
+  final searchMaxLng = trackMaxLng + deltaLng;
+
   for (final road in roads) {
     if (road.coordinates.length < 2) continue;
     final id = road.id.toInt();
     if (matched.contains(id)) continue;
 
+    // Fast rejection: If road's bounding box is outside track search area, skip completely!
+    if (road.maxLat < searchMinLat ||
+        road.minLat > searchMaxLat ||
+        road.maxLng < searchMinLng ||
+        road.minLng > searchMaxLng) {
+      continue;
+    }
+
     bool near = false;
     outer:
     for (final sample in samples) {
+      // Check if sample is within road's extended bbox before checking individual vertices
+      if (!road.isNearBBox(sample.latitude, sample.longitude, deltaLat, deltaLng)) {
+        continue;
+      }
       for (final c in road.coordinates) {
         final d = distance.as(LengthUnit.Meter, sample, LatLng(c[1], c[0]));
         if (d <= radiusMeters) {
@@ -94,8 +128,44 @@ class _LocalGovRoadsArgs {
 
 List<RoadModel> _findRoadsInLocalGovSync(_LocalGovRoadsArgs args) {
   final result = <RoadModel>[];
+  if (args.boundaryRings.isEmpty || args.roads.isEmpty) return result;
+
+  // Precompute bounding boxes for each boundary ring to avoid running
+  // ray-casting on thousands of non-overlapping roads
+  final ringBBoxes = <List<double>>[];
+  double overallMinLat = double.infinity;
+  double overallMaxLat = -double.infinity;
+  double overallMinLng = double.infinity;
+  double overallMaxLng = -double.infinity;
+
+  for (final ring in args.boundaryRings) {
+    double minLat = double.infinity;
+    double maxLat = -double.infinity;
+    double minLng = double.infinity;
+    double maxLng = -double.infinity;
+    for (final pt in ring) {
+      if (pt.latitude < minLat) minLat = pt.latitude;
+      if (pt.latitude > maxLat) maxLat = pt.latitude;
+      if (pt.longitude < minLng) minLng = pt.longitude;
+      if (pt.longitude > maxLng) maxLng = pt.longitude;
+    }
+    ringBBoxes.add([minLat, maxLat, minLng, maxLng]);
+    if (minLat < overallMinLat) overallMinLat = minLat;
+    if (maxLat > overallMaxLat) overallMaxLat = maxLat;
+    if (minLng < overallMinLng) overallMinLng = minLng;
+    if (maxLng > overallMaxLng) overallMaxLng = maxLng;
+  }
+
   for (final road in args.roads) {
     if (road.coordinates.isEmpty) continue;
+    // Discard road if outside overall local gov bounding box
+    if (road.maxLat < overallMinLat ||
+        road.minLat > overallMaxLat ||
+        road.maxLng < overallMinLng ||
+        road.minLng > overallMaxLng) {
+      continue;
+    }
+
     final samples = <LatLng>[];
     for (int i = 0; i < road.coordinates.length; i += 4) {
       final c = road.coordinates[i];
@@ -107,8 +177,23 @@ List<RoadModel> _findRoadsInLocalGovSync(_LocalGovRoadsArgs args) {
     }
 
     bool matchedRoad = false;
-    for (final p in samples) {
-      for (final ring in args.boundaryRings) {
+    for (int rIdx = 0; rIdx < args.boundaryRings.length; rIdx++) {
+      final bbox = ringBBoxes[rIdx];
+      // Fast check: does road bbox intersect this ring's bbox?
+      if (road.maxLat < bbox[0] ||
+          road.minLat > bbox[1] ||
+          road.maxLng < bbox[2] ||
+          road.minLng > bbox[3]) {
+        continue;
+      }
+      final ring = args.boundaryRings[rIdx];
+      for (final p in samples) {
+        if (p.latitude < bbox[0] ||
+            p.latitude > bbox[1] ||
+            p.longitude < bbox[2] ||
+            p.longitude > bbox[3]) {
+          continue;
+        }
         if (_rayCastPointInRing(p, ring)) {
           matchedRoad = true;
           break;

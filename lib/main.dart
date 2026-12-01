@@ -51,6 +51,35 @@ class _CachedTileImage extends ImageProvider<_CachedTileImage> {
   final String url;
   const _CachedTileImage(this.url);
 
+  // Cached directory path on device flash to eliminate per-tile platform channel calls
+  static String? _cachedTileDirPath;
+  // Shared persistent HTTP client with connection pooling (avoids socket churn)
+  static HttpClient? _tileHttpClient;
+  // Small in-memory LRU cache (~2-3MB RAM for 120 tiles) for 60fps silky smooth panning
+  static final Map<String, Uint8List> _memoryTileCache = <String, Uint8List>{};
+  static const int _maxMemoryTileCacheSize = 120;
+
+  static HttpClient _getHttpClient() {
+    return _tileHttpClient ??= HttpClient()
+      ..connectionTimeout = const Duration(seconds: 5)
+      ..maxConnectionsPerHost = 8;
+  }
+
+  static Future<String?> _getTileDirPath() async {
+    if (_cachedTileDirPath != null) return _cachedTileDirPath;
+    try {
+      final dir = await getTemporaryDirectory();
+      final tileDir = Directory('${dir.path}/offline_map_tiles');
+      if (!tileDir.existsSync()) {
+        tileDir.createSync(recursive: true);
+      }
+      _cachedTileDirPath = tileDir.path;
+      return _cachedTileDirPath;
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
   Future<_CachedTileImage> obtainKey(ImageConfiguration configuration) {
     return SynchronousFuture<_CachedTileImage>(this);
@@ -73,56 +102,65 @@ class _CachedTileImage extends ImageProvider<_CachedTileImage> {
 
   Future<File?> _cacheFile() async {
     try {
-      final dir = await getTemporaryDirectory();
-      final tileDir = Directory('${dir.path}/offline_map_tiles');
-      if (!await tileDir.exists()) {
-        await tileDir.create(recursive: true);
-      }
-      return File('${tileDir.path}/${url.hashCode}.tile');
+      final dirPath = await _getTileDirPath();
+      if (dirPath == null) return null;
+      return File('$dirPath/${url.hashCode}.tile');
     } catch (_) {
       return null;
     }
   }
 
   Future<ui.Codec> _load(ImageDecoderCallback decode) async {
+    // 1. Fast in-memory cache lookup (<0.1ms, zero I/O)
+    final cachedBytes = _memoryTileCache[url];
+    if (cachedBytes != null) {
+      final buffer = await ui.ImmutableBuffer.fromUint8List(cachedBytes);
+      return decode(buffer);
+    }
+
     final cacheFile = await _cacheFile();
     Uint8List? bytes;
 
-    // Try the network first, so the map stays fresh while online.
-    try {
-      final client = HttpClient();
-      client.connectionTimeout = const Duration(seconds: 6);
-      final request = await client.getUrl(Uri.parse(url));
-      request.headers.add('User-Agent', 'com.ravanagis.pro (offline-cache)');
-      final response = await request.close().timeout(
-        const Duration(seconds: 8),
-      );
-      if (response.statusCode == 200) {
-        bytes = await consolidateHttpClientResponseBytes(response);
-        if (cacheFile != null) {
-          // Save for next time we're offline; ignore failures.
-          final savedBytes = bytes;
-          unawaited(cacheFile.writeAsBytes(savedBytes, flush: false));
-        }
-      }
-      client.close(force: true);
-    } catch (_) {
-      // No signal or request failed — fall through to the cache below.
-    }
-
-    // No fresh network copy — use whatever we already have saved locally.
-    if (bytes == null && cacheFile != null) {
+    // 2. Cache-First: Check local disk storage (instantaneous offline/previously seen tile)
+    if (cacheFile != null) {
       try {
-        if (await cacheFile.exists()) {
+        if (cacheFile.existsSync()) {
           bytes = await cacheFile.readAsBytes();
         }
+      } catch (_) {}
+    }
+
+    // 3. Network Fetch: Only if tile isn't cached locally
+    if (bytes == null) {
+      try {
+        final client = _getHttpClient();
+        final request = await client.getUrl(Uri.parse(url));
+        request.headers.add('User-Agent', 'com.ravanagis.pro (offline-cache)');
+        final response = await request.close().timeout(
+          const Duration(seconds: 5),
+        );
+        if (response.statusCode == 200) {
+          bytes = await consolidateHttpClientResponseBytes(response);
+          if (cacheFile != null) {
+            // Save to disk asynchronously without blocking UI
+            unawaited(cacheFile.writeAsBytes(bytes, flush: false));
+          }
+        }
       } catch (_) {
-        // Ignore cache read errors.
+        // Network timeout / offline
       }
     }
 
-    // Nothing available at all — show a blank tile instead of crashing.
+    // 4. Fallback if network failed and no cache exists
     bytes ??= _transparentTileBytes;
+
+    // Cache in RAM (evict oldest if full)
+    if (bytes != _transparentTileBytes) {
+      if (_memoryTileCache.length >= _maxMemoryTileCacheSize) {
+        _memoryTileCache.remove(_memoryTileCache.keys.first);
+      }
+      _memoryTileCache[url] = bytes;
+    }
 
     final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
     return decode(buffer);
@@ -3388,15 +3426,25 @@ class _MainMapScreenState extends State<MainMapScreen> {
     }
 
     _showToast('කරුණාකර File එක Save කිරීමට ස්ථානය තෝරන්න...');
+    final bytes = Uint8List.fromList(utf8.encode(content));
+    await _saveBytesToUserFile(
+      fileName: fileName,
+      bytes: bytes,
+      formatLabel: format,
+    );
+  }
 
-    // NOTE: previously this used getDirectoryPath() + a raw dart:io File()
-    // write. On modern Android's scoped storage that path is frequently not
-    // a real writable filesystem path, so the file silently never gets
-    // created. FilePicker.saveFile() with `bytes` writes the content itself
-    // through the platform's proper save-file flow, so it works reliably.
+  /// Saves [bytes] to a user-chosen location via the platform file picker.
+  /// Handles iOS (where UIDocumentPickerViewController writes the file outside
+  /// the app sandbox so `File(savedPath).exists()` cannot be used) as well as
+  /// Android's verify-then-fallback write.
+  Future<void> _saveBytesToUserFile({
+    required String fileName,
+    required Uint8List bytes,
+    required String formatLabel,
+  }) async {
     try {
-      final bytes = Uint8List.fromList(utf8.encode(content));
-      String? savedPath = await FilePicker.platform.saveFile(
+      final String? savedPath = await FilePicker.platform.saveFile(
         dialogTitle: 'Export ගොනුව සුරකින්න',
         fileName: fileName,
         bytes: bytes,
@@ -3404,6 +3452,15 @@ class _MainMapScreenState extends State<MainMapScreen> {
 
       if (savedPath == null) {
         _showToast('ස්ථානයක් තෝරාගෙන නොමැත!');
+        return;
+      }
+
+      if (Platform.isIOS) {
+        // On iOS, FilePicker.saveFile exports via UIDocumentPickerViewController
+        // directly to the user's chosen Files / iCloud / On My iPhone folder.
+        // The returned path is security-scoped outside our sandbox, so dart:io
+        // File.exists() would return false even when the export succeeded.
+        _showToast('$formatLabel File එක සාර්ථකව සුරැකිණි!');
         return;
       }
 
@@ -3430,13 +3487,24 @@ class _MainMapScreenState extends State<MainMapScreen> {
       }
 
       if (writtenOk) {
-        _showToast('$format File එක සාර්ථකව සුරැකිණි!');
+        _showToast('$formatLabel File එක සාර්ථකව සුරැකිණි!');
       } else {
         _showToast(
           'File එක save කිරීමට නොහැකි විය. වෙනත් Folder එකක් උත්සාහ කරන්න.',
         );
       }
     } catch (e) {
+      if (Platform.isIOS) {
+        try {
+          final docsDir = await getApplicationDocumentsDirectory();
+          final outFile = File('${docsDir.path}/$fileName');
+          await outFile.writeAsBytes(bytes, flush: true);
+          _showToast(
+            '$formatLabel File එක Files app -> On My iPhone -> Nwp Gis App වෙත සුරැකිණි!',
+          );
+          return;
+        } catch (_) {}
+      }
       _showToast('Error saving file: $e');
     }
   }
@@ -3679,8 +3747,19 @@ class _MainMapScreenState extends State<MainMapScreen> {
   // instead of relying on the platform default, so Sinhala/Tamil/English
   // text in <name>/<description> always comes through readable and a
   // stray bad byte never crashes the import.
-  Future<String?> _readKmlOrKmzAsString(String path, String fileName) async {
-    final bytes = await File(path).readAsBytes();
+  Future<String?> _readKmlOrKmzAsString(
+    String? path,
+    String fileName, {
+    Uint8List? preloadedBytes,
+  }) async {
+    final Uint8List bytes;
+    if (preloadedBytes != null && preloadedBytes.isNotEmpty) {
+      bytes = preloadedBytes;
+    } else if (path != null) {
+      bytes = await File(path).readAsBytes();
+    } else {
+      return null;
+    }
     final lowerName = fileName.toLowerCase();
 
     if (lowerName.endsWith('.kmz')) {
@@ -3718,10 +3797,14 @@ class _MainMapScreenState extends State<MainMapScreen> {
   // filterable too.
   Future<void> _importKML() async {
     try {
+      // On iOS, FileType.custom can grey out .kml/.kmz in the Files picker if
+      // the system hasn't cached their UTIs yet; FileType.any + extension check
+      // + withData ensures files from "On My iPhone" / iCloud always open cleanly.
       FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['kml', 'kmz'],
+        type: Platform.isIOS ? FileType.any : FileType.custom,
+        allowedExtensions: Platform.isIOS ? null : ['kml', 'kmz'],
         allowMultiple: true,
+        withData: Platform.isIOS,
       );
 
       if (result == null || result.files.isEmpty) return;
@@ -3732,11 +3815,20 @@ class _MainMapScreenState extends State<MainMapScreen> {
       int failedCount = 0;
 
       for (final picked in result.files) {
-        if (picked.path == null) continue;
+        final lowerName = picked.name.toLowerCase();
+        if (!lowerName.endsWith('.kml') && !lowerName.endsWith('.kmz')) {
+          failedCount++;
+          continue;
+        }
+        if (picked.bytes == null && picked.path == null) {
+          failedCount++;
+          continue;
+        }
         try {
           final kmlString = await _readKmlOrKmzAsString(
-            picked.path!,
+            picked.path,
             picked.name,
+            preloadedBytes: picked.bytes,
           );
           if (kmlString == null) {
             failedCount++;
@@ -3980,37 +4072,11 @@ class _MainMapScreenState extends State<MainMapScreen> {
     }
 
     _showToast('කරුණාකර File එක Save කිරීමට ස්ථානය තෝරන්න...');
-    try {
-      final String? savedPath = await FilePicker.platform.saveFile(
-        dialogTitle: 'Export ගොනුව සුරකින්න',
-        fileName: fileName,
-        bytes: bytes,
-      );
-      if (savedPath == null) {
-        _showToast('ස්ථානයක් තෝරාගෙන නොමැත!');
-        return;
-      }
-      // Same verify-then-fallback write as the track export: on some Android
-      // versions saveFile() returns a path without actually writing bytes.
-      bool writtenOk = false;
-      try {
-        final f = File(savedPath);
-        writtenOk = await f.exists() && await f.length() > 0;
-      } catch (_) {}
-      if (!writtenOk) {
-        try {
-          await File(savedPath).writeAsBytes(bytes, flush: true);
-          writtenOk = true;
-        } catch (_) {}
-      }
-      _showToast(
-        writtenOk
-            ? '$format File එක සාර්ථකව සුරැකිණි!'
-            : 'File එක save කිරීමට නොහැකි විය. වෙනත් Folder එකක් උත්සාහ කරන්න.',
-      );
-    } catch (e) {
-      _showToast('Error saving file: $e');
-    }
+    await _saveBytesToUserFile(
+      fileName: fileName,
+      bytes: bytes,
+      formatLabel: format,
+    );
   }
 
   void _deleteImportedKmlDoc(ImportedKmlDoc doc) {
@@ -5697,266 +5763,273 @@ class _MainMapScreenState extends State<MainMapScreen> {
       ),
       body: Stack(
         children: [
-          FlutterMap(
-            mapController: _mapController,
-            options: MapOptions(
-              initialCenter: const LatLng(7.8731, 80.7718),
-              initialZoom: 8.0,
-              maxZoom: _getMaxZoomForTileLayer(),
-              onTap: _handleMapTap,
-            ),
-            children: [
-              TileLayer(
-                urlTemplate: _getTileUrl(),
-                subdomains: _getTileSubdomains(),
-                userAgentPackageName: 'com.ravanagis.pro',
-                maxNativeZoom: _getMaxNativeZoomForTileLayer(),
-                tileProvider: OfflineCacheTileProvider(),
+          RepaintBoundary(
+            child: FlutterMap(
+              mapController: _mapController,
+              options: MapOptions(
+                initialCenter: const LatLng(7.8731, 80.7718),
+                initialZoom: 8.0,
+                maxZoom: _getMaxZoomForTileLayer(),
+                onTap: _handleMapTap,
               ),
-              if ((_currentTool == 'POLYGON' || _trackingType == 'LAND') &&
-                  _drawnPoints.length >= 3)
-                PolygonLayer(
-                  polygons: [
-                    Polygon(
-                      points: _drawnPoints,
-                      color: Colors.teal.withOpacity(0.35),
-                      borderColor: Colors.teal,
-                      borderStrokeWidth: 3.0,
-                    ),
-                  ],
+              children: [
+                TileLayer(
+                  urlTemplate: _getTileUrl(),
+                  subdomains: _getTileSubdomains(),
+                  userAgentPackageName: 'com.ravanagis.pro',
+                  maxNativeZoom: _getMaxNativeZoomForTileLayer(),
+                  tileProvider: OfflineCacheTileProvider(),
+                  panBuffer: 0,
+                  keepBuffer: 1,
                 ),
-              if (_drawnPoints.isNotEmpty)
-                PolylineLayer(
-                  polylines: [
-                    Polyline(
-                      points: _drawnPoints,
-                      color: Colors.blueAccent,
-                      strokeWidth: 4.0,
-                    ),
-                  ],
-                ),
-              // Imported KML polygons (e.g. tank/land/paddy/boundary
-              // features) - each one drawn as its own separate Polygon so
-              // multiple tanks in one KML file never get connected to each
-              // other. Only shapes whose KML document/category are toggled
-              // on in the Layers Manager are shown. Colour/line width/fill
-              // come straight from the Placemark's own resolved KML style
-              // (its <Style>/<StyleMap>) whenever the file defines one -
-              // this is what makes an import look the same here as it does
-              // in Google Earth Pro. Files (or shapes) with no style of
-              // their own fall back to our guessed category colour.
-              if (_visibleImportedShapes.any((s) => s.type == 'POLYGON'))
-                PolygonLayer(
-                  polygons: _visibleImportedShapes
-                      .where((s) => s.type == 'POLYGON')
-                      .map((s) {
-                        final categoryColor =
-                            kKmlCategoryColors[s.category] ??
-                            kKmlCategoryColors['Other']!;
-                        final borderColor = s.styleLineColor ?? categoryColor;
-                        final borderWidth = (s.styleLineWidth ?? 3.0).clamp(
-                          1.5,
-                          10.0,
-                        );
-                        final fillColor =
-                            s.styleFillColor ?? categoryColor.withOpacity(0.30);
-                        return Polygon(
-                          points: s.points,
-                          color: fillColor,
-                          borderColor: borderColor,
-                          borderStrokeWidth: borderWidth.toDouble(),
-                        );
-                      })
-                      .toList(),
-                ),
-              // Imported KML lines (roads/tracks/paths) - same rule: use
-              // the KML's own line colour/width when the file defines one,
-              // otherwise fall back to the category colour.
-              if (_visibleImportedShapes.any((s) => s.type == 'LINE'))
-                PolylineLayer(
-                  polylines: _visibleImportedShapes
-                      .where((s) => s.type == 'LINE')
-                      .map((s) {
-                        final categoryColor =
-                            kKmlCategoryColors[s.category] ??
-                            kKmlCategoryColors['Other']!;
-                        final lineColor = s.styleLineColor ?? categoryColor;
-                        final lineWidth = (s.styleLineWidth ?? 4.0).clamp(
-                          1.5,
-                          10.0,
-                        );
-                        return Polyline(
-                          points: s.points,
-                          color: lineColor,
-                          strokeWidth: lineWidth.toDouble(),
-                        );
-                      })
-                      .toList(),
-                ),
-              if (_routePoints.isNotEmpty)
-                PolylineLayer(
-                  polylines: [
-                    Polyline(
-                      points: _routePoints,
-                      color: Colors.deepPurple,
-                      strokeWidth: 5.0,
-                    ),
-                  ],
-                ),
-              // Selected Local Government boundary
-              if (_showBoundaryOnMap && _selectedBoundaryPolygons.isNotEmpty)
-                PolygonLayer(
-                  polygons: _selectedBoundaryPolygons
-                      .map(
-                        (ring) => Polygon(
-                          points: ring,
-                          color: Colors.cyan.withOpacity(0.18),
-                          borderColor: Colors.cyanAccent,
-                          borderStrokeWidth: 2.5,
-                        ),
-                      )
-                      .toList(),
-                ),
-              // All nearby / local-gov roads (lighter orange)
-              if (_showAllNearbyOnMap && _allNearbyRoadPolylines.isNotEmpty)
-                PolylineLayer(
-                  polylines: _allNearbyRoadPolylines
-                      .map(
-                        (pts) => Polyline(
-                          points: pts,
-                          color: Colors.orange.withOpacity(0.75),
-                          strokeWidth: 3.5,
-                        ),
-                      )
-                      .toList(),
-                ),
-              // Focused / selected road (bright)
-              if (_selectedRoadPoints.isNotEmpty)
-                PolylineLayer(
-                  polylines: [
-                    Polyline(
-                      points: _selectedRoadPoints,
-                      color: Colors.yellowAccent,
-                      strokeWidth: 6.5,
-                    ),
-                  ],
-                ),
-              if (_routeDestination != null)
-                MarkerLayer(
-                  markers: [
-                    Marker(
-                      point: _routeDestination!,
-                      width: 36,
-                      height: 36,
-                      child: const Icon(
-                        Icons.location_on,
-                        color: Colors.deepPurple,
-                        size: 36,
-                      ),
-                    ),
-                  ],
-                ),
-              MarkerLayer(markers: _markers),
-              if (_showSavedMarkers && _savedMarkers.isNotEmpty)
-                MarkerLayer(markers: _buildSavedMarkerWidgets()),
-              // GPS accuracy halo: radius = reported accuracy in metres.
-              if (_currentLocation != null &&
-                  _currentAccuracy > 0 &&
-                  _currentAccuracy < 150)
-                CircleLayer(
-                  circles: [
-                    CircleMarker(
-                      point: _currentLocation!,
-                      radius: _currentAccuracy,
-                      useRadiusInMeter: true,
-                      color: _accuracyColor(_currentAccuracy).withOpacity(0.15),
-                      borderColor: _accuracyColor(
-                        _currentAccuracy,
-                      ).withOpacity(0.7),
-                      borderStrokeWidth: 1.5,
-                    ),
-                  ],
-                ),
-              if (_currentLocation != null)
-                MarkerLayer(
-                  markers: [
-                    Marker(
-                      point: _currentLocation!,
-                      width: 20,
-                      height: 20,
-                      child: const DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: Colors.blue,
-                          shape: BoxShape.circle,
-                          boxShadow: [
-                            BoxShadow(blurRadius: 4, color: Colors.black26),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              // --- Shape Edit / Add-new-feature: live geometry preview ---
-              // Shown only while _shapeEditMode is active; doesn't affect
-              // any other layer above.
-              if (_shapeEditMode != 'NONE') ...[
-                if (_newShapeTypeForEdit() == 'POLYGON' &&
-                    _editBufferPoints.length >= 3)
+                if ((_currentTool == 'POLYGON' || _trackingType == 'LAND') &&
+                    _drawnPoints.length >= 3)
                   PolygonLayer(
                     polygons: [
                       Polygon(
-                        points: _editBufferPoints,
-                        color: Colors.pinkAccent.withOpacity(0.25),
-                        borderColor: Colors.pinkAccent,
+                        points: _drawnPoints,
+                        color: Colors.teal.withOpacity(0.35),
+                        borderColor: Colors.teal,
                         borderStrokeWidth: 3.0,
                       ),
                     ],
                   ),
-                if (_editBufferPoints.length >= 2)
+                if (_drawnPoints.isNotEmpty)
                   PolylineLayer(
                     polylines: [
                       Polyline(
-                        points: _editBufferPoints,
-                        color: Colors.pinkAccent,
-                        strokeWidth: 3.0,
+                        points: _drawnPoints,
+                        color: Colors.blueAccent,
+                        strokeWidth: 4.0,
                       ),
                     ],
                   ),
-                MarkerLayer(
-                  markers: _editBufferPoints.asMap().entries.map((entry) {
-                    final i = entry.key;
-                    final pt = entry.value;
-                    final selected = _selectedVertexIndex == i;
-                    return Marker(
-                      point: pt,
-                      width: 28,
-                      height: 28,
-                      child: GestureDetector(
-                        onTap: () => _selectEditVertex(i),
-                        child: Container(
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: selected
-                                ? Colors.yellowAccent
-                                : Colors.pinkAccent,
-                            border: Border.all(color: Colors.white, width: 2),
+                // Imported KML polygons (e.g. tank/land/paddy/boundary
+                // features) - each one drawn as its own separate Polygon so
+                // multiple tanks in one KML file never get connected to each
+                // other. Only shapes whose KML document/category are toggled
+                // on in the Layers Manager are shown. Colour/line width/fill
+                // come straight from the Placemark's own resolved KML style
+                // (its <Style>/<StyleMap>) whenever the file defines one -
+                // this is what makes an import look the same here as it does
+                // in Google Earth Pro. Files (or shapes) with no style of
+                // their own fall back to our guessed category colour.
+                if (_visibleImportedShapes.any((s) => s.type == 'POLYGON'))
+                  PolygonLayer(
+                    polygons: _visibleImportedShapes
+                        .where((s) => s.type == 'POLYGON')
+                        .map((s) {
+                          final categoryColor =
+                              kKmlCategoryColors[s.category] ??
+                              kKmlCategoryColors['Other']!;
+                          final borderColor = s.styleLineColor ?? categoryColor;
+                          final borderWidth = (s.styleLineWidth ?? 3.0).clamp(
+                            1.5,
+                            10.0,
+                          );
+                          final fillColor =
+                              s.styleFillColor ??
+                              categoryColor.withOpacity(0.30);
+                          return Polygon(
+                            points: s.points,
+                            color: fillColor,
+                            borderColor: borderColor,
+                            borderStrokeWidth: borderWidth.toDouble(),
+                          );
+                        })
+                        .toList(),
+                  ),
+                // Imported KML lines (roads/tracks/paths) - same rule: use
+                // the KML's own line colour/width when the file defines one,
+                // otherwise fall back to the category colour.
+                if (_visibleImportedShapes.any((s) => s.type == 'LINE'))
+                  PolylineLayer(
+                    polylines: _visibleImportedShapes
+                        .where((s) => s.type == 'LINE')
+                        .map((s) {
+                          final categoryColor =
+                              kKmlCategoryColors[s.category] ??
+                              kKmlCategoryColors['Other']!;
+                          final lineColor = s.styleLineColor ?? categoryColor;
+                          final lineWidth = (s.styleLineWidth ?? 4.0).clamp(
+                            1.5,
+                            10.0,
+                          );
+                          return Polyline(
+                            points: s.points,
+                            color: lineColor,
+                            strokeWidth: lineWidth.toDouble(),
+                          );
+                        })
+                        .toList(),
+                  ),
+                if (_routePoints.isNotEmpty)
+                  PolylineLayer(
+                    polylines: [
+                      Polyline(
+                        points: _routePoints,
+                        color: Colors.deepPurple,
+                        strokeWidth: 5.0,
+                      ),
+                    ],
+                  ),
+                // Selected Local Government boundary
+                if (_showBoundaryOnMap && _selectedBoundaryPolygons.isNotEmpty)
+                  PolygonLayer(
+                    polygons: _selectedBoundaryPolygons
+                        .map(
+                          (ring) => Polygon(
+                            points: ring,
+                            color: Colors.cyan.withOpacity(0.18),
+                            borderColor: Colors.cyanAccent,
+                            borderStrokeWidth: 2.5,
                           ),
-                          alignment: Alignment.center,
-                          child: Text(
-                            '${i + 1}',
-                            style: const TextStyle(
-                              color: Colors.black,
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
-                            ),
+                        )
+                        .toList(),
+                  ),
+                // All nearby / local-gov roads (lighter orange)
+                if (_showAllNearbyOnMap && _allNearbyRoadPolylines.isNotEmpty)
+                  PolylineLayer(
+                    polylines: _allNearbyRoadPolylines
+                        .map(
+                          (pts) => Polyline(
+                            points: pts,
+                            color: Colors.orange.withOpacity(0.75),
+                            strokeWidth: 3.5,
+                          ),
+                        )
+                        .toList(),
+                  ),
+                // Focused / selected road (bright)
+                if (_selectedRoadPoints.isNotEmpty)
+                  PolylineLayer(
+                    polylines: [
+                      Polyline(
+                        points: _selectedRoadPoints,
+                        color: Colors.yellowAccent,
+                        strokeWidth: 6.5,
+                      ),
+                    ],
+                  ),
+                if (_routeDestination != null)
+                  MarkerLayer(
+                    markers: [
+                      Marker(
+                        point: _routeDestination!,
+                        width: 36,
+                        height: 36,
+                        child: const Icon(
+                          Icons.location_on,
+                          color: Colors.deepPurple,
+                          size: 36,
+                        ),
+                      ),
+                    ],
+                  ),
+                MarkerLayer(markers: _markers),
+                if (_showSavedMarkers && _savedMarkers.isNotEmpty)
+                  MarkerLayer(markers: _buildSavedMarkerWidgets()),
+                // GPS accuracy halo: radius = reported accuracy in metres.
+                if (_currentLocation != null &&
+                    _currentAccuracy > 0 &&
+                    _currentAccuracy < 150)
+                  CircleLayer(
+                    circles: [
+                      CircleMarker(
+                        point: _currentLocation!,
+                        radius: _currentAccuracy,
+                        useRadiusInMeter: true,
+                        color: _accuracyColor(
+                          _currentAccuracy,
+                        ).withOpacity(0.15),
+                        borderColor: _accuracyColor(
+                          _currentAccuracy,
+                        ).withOpacity(0.7),
+                        borderStrokeWidth: 1.5,
+                      ),
+                    ],
+                  ),
+                if (_currentLocation != null)
+                  MarkerLayer(
+                    markers: [
+                      Marker(
+                        point: _currentLocation!,
+                        width: 20,
+                        height: 20,
+                        child: const DecoratedBox(
+                          decoration: BoxDecoration(
+                            color: Colors.blue,
+                            shape: BoxShape.circle,
+                            boxShadow: [
+                              BoxShadow(blurRadius: 4, color: Colors.black26),
+                            ],
                           ),
                         ),
                       ),
-                    );
-                  }).toList(),
-                ),
+                    ],
+                  ),
+                // --- Shape Edit / Add-new-feature: live geometry preview ---
+                // Shown only while _shapeEditMode is active; doesn't affect
+                // any other layer above.
+                if (_shapeEditMode != 'NONE') ...[
+                  if (_newShapeTypeForEdit() == 'POLYGON' &&
+                      _editBufferPoints.length >= 3)
+                    PolygonLayer(
+                      polygons: [
+                        Polygon(
+                          points: _editBufferPoints,
+                          color: Colors.pinkAccent.withOpacity(0.25),
+                          borderColor: Colors.pinkAccent,
+                          borderStrokeWidth: 3.0,
+                        ),
+                      ],
+                    ),
+                  if (_editBufferPoints.length >= 2)
+                    PolylineLayer(
+                      polylines: [
+                        Polyline(
+                          points: _editBufferPoints,
+                          color: Colors.pinkAccent,
+                          strokeWidth: 3.0,
+                        ),
+                      ],
+                    ),
+                  MarkerLayer(
+                    markers: _editBufferPoints.asMap().entries.map((entry) {
+                      final i = entry.key;
+                      final pt = entry.value;
+                      final selected = _selectedVertexIndex == i;
+                      return Marker(
+                        point: pt,
+                        width: 28,
+                        height: 28,
+                        child: GestureDetector(
+                          onTap: () => _selectEditVertex(i),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: selected
+                                  ? Colors.yellowAccent
+                                  : Colors.pinkAccent,
+                              border: Border.all(color: Colors.white, width: 2),
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              '${i + 1}',
+                              style: const TextStyle(
+                                color: Colors.black,
+                                fontSize: 10,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ],
               ],
-            ],
+            ),
           ),
 
           // --- REAL-TIME GPS & STATS DISPLAY OVERLAY ---

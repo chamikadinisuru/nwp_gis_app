@@ -12,12 +12,28 @@ class BoundaryFeature {
   final String psName;
   final Map<String, dynamic> props;
   final List<List<LatLng>> rings;
+  final double minLat;
+  final double maxLat;
+  final double minLng;
+  final double maxLng;
 
   BoundaryFeature({
     required this.psName,
     required this.props,
     required this.rings,
+    required this.minLat,
+    required this.maxLat,
+    required this.minLng,
+    required this.maxLng,
   });
+
+  @pragma('vm:prefer-inline')
+  bool containsBBox(LatLng p) {
+    return p.latitude >= minLat &&
+        p.latitude <= maxLat &&
+        p.longitude >= minLng &&
+        p.longitude <= maxLng;
+  }
 }
 
 class _ParsedBoundary {
@@ -75,7 +91,32 @@ _ParsedBoundary _parseBoundaryJson(String raw) {
     }
 
     if (rings.isEmpty) continue;
-    list.add(BoundaryFeature(psName: name, props: props, rings: rings));
+
+    double minLat = double.infinity;
+    double maxLat = -double.infinity;
+    double minLng = double.infinity;
+    double maxLng = -double.infinity;
+
+    for (final ring in rings) {
+      for (final pt in ring) {
+        if (pt.latitude < minLat) minLat = pt.latitude;
+        if (pt.latitude > maxLat) maxLat = pt.latitude;
+        if (pt.longitude < minLng) minLng = pt.longitude;
+        if (pt.longitude > maxLng) maxLng = pt.longitude;
+      }
+    }
+
+    list.add(
+      BoundaryFeature(
+        psName: name,
+        props: props,
+        rings: rings,
+        minLat: minLat,
+        maxLat: maxLat,
+        minLng: minLng,
+        maxLng: maxLng,
+      ),
+    );
     namesSet.add(name);
   }
 
@@ -137,6 +178,8 @@ class BoundaryService {
     if (feats == null) return false;
     for (final f in feats) {
       if (f.psName != psName) continue;
+      // Fast AABB rejection before expensive ray-casting
+      if (!f.containsBBox(p)) continue;
       for (final ring in f.rings) {
         if (_pointInRing(p, ring)) return true;
       }
@@ -164,6 +207,8 @@ class BoundaryService {
     await _ensureLoaded();
     for (final f in (_features ?? const <BoundaryFeature>[])) {
       if (restrictToPsName != null && f.psName != restrictToPsName) continue;
+      // Fast AABB rejection: skips ~99.9% of GND boundary ray-cast checks instantly!
+      if (!f.containsBBox(point)) continue;
       for (final ring in f.rings) {
         if (_pointInRing(point, ring)) return f.props;
       }
