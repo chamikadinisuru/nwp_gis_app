@@ -2073,13 +2073,25 @@ class _MainMapScreenState extends State<MainMapScreen> {
   // distance-to-segment - and if so shows that shape's data. Returns true
   // if something was hit (so the caller can stop looking further).
   bool _handleImportedShapeTap(LatLng point) {
-    for (var shape in _visibleImportedShapes.where(
-      (s) => s.type == 'POLYGON',
+    // Among all visible polygons containing [point], pick the smallest-area
+    // polygon (breaking ties by most recently added) so a smaller/newer
+    // polygon inside a larger boundary is always selected accurately.
+    ImportedShape? bestPolygon;
+    double bestArea = double.infinity;
+    for (final shape in _visibleImportedShapes.where(
+      (s) => s.type == 'POLYGON' && s.points.length >= 3,
     )) {
       if (_isPointInPolygon(point, shape.points)) {
-        _showImportedShapeDetailsSheet(shape);
-        return true;
+        final area = _calculateAreaSqmFor(shape.points);
+        if (bestPolygon == null || area <= bestArea) {
+          bestArea = area;
+          bestPolygon = shape;
+        }
       }
+    }
+    if (bestPolygon != null) {
+      _showImportedShapeDetailsSheet(bestPolygon);
+      return true;
     }
 
     ImportedShape? nearestLine;
@@ -2235,6 +2247,9 @@ class _MainMapScreenState extends State<MainMapScreen> {
       _newShapeType = type;
       _shapeEditMode = 'DRAW_NEW';
       _selectedVertexIndex = null;
+      if (!_isTracking) {
+        _currentTool = 'PAN';
+      }
     });
     _showToast('සිතියම tap කර නව Shape එකේ ලක්ෂ්‍ය එකතු කරන්න.');
   }
