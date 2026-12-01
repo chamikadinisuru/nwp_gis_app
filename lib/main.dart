@@ -135,7 +135,7 @@ class _CachedTileImage extends ImageProvider<_CachedTileImage> {
       try {
         final client = _getHttpClient();
         final request = await client.getUrl(Uri.parse(url));
-        request.headers.add('User-Agent', 'com.ravanagis.pro (offline-cache)');
+        request.headers.add('User-Agent', 'NWP-GIS-Pro/1.0.1 (Flutter)');
         final response = await request.close().timeout(
           const Duration(seconds: 5),
         );
@@ -4350,47 +4350,35 @@ class _MainMapScreenState extends State<MainMapScreen> {
         return 'https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png';
       case 'OSM':
       default:
-        return 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+        return 'https://{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}';
     }
   }
 
-  // OSM raster tiles are only served natively up to zoom 19, but
-  // flutter_map can over-zoom (scale up) the last available tile past
-  // that, which is useful here for closely inspecting tank/land boundary
-  // edges. Capped at 21 to match this app's satellite/topo layers rather
-  // than left unbounded, since tiles beyond native zoom just get blurrier
-  // with no extra real detail.
   double _getMaxZoomForTileLayer() {
     switch (_selectedTileLayer) {
-      case 'OSM':
-        return 21.0;
+      case 'TOPO':
+        return 20.0;
       default:
         return 22.0;
     }
   }
 
-  // The real max zoom each tile SERVER actually has images for. Using a
-  // flat 21 for every layer (as before) meant that zooming into OSM past
-  // 19 silently requested tiles that don't exist on OSM's server, showing
-  // blank/missing tiles - this was very likely the real "zoom problem".
-  // With the correct native limit per layer, flutter_map instead scales
-  // up the last real tile so the map keeps looking populated while
-  // zooming further in.
   int _getMaxNativeZoomForTileLayer() {
     switch (_selectedTileLayer) {
       case 'SATELLITE':
         return 21;
       case 'TOPO':
-        return 21;
+        return 17;
       case 'OSM':
       default:
-        return 19;
+        return 21;
     }
   }
 
   List<String> _getTileSubdomains() {
     switch (_selectedTileLayer) {
       case 'SATELLITE':
+      case 'OSM':
         return const ['mt0', 'mt1', 'mt2', 'mt3'];
       case 'TOPO':
         return const ['a', 'b', 'c'];
@@ -5774,6 +5762,7 @@ class _MainMapScreenState extends State<MainMapScreen> {
               ),
               children: [
                 TileLayer(
+                  key: ValueKey(_selectedTileLayer),
                   urlTemplate: _getTileUrl(),
                   subdomains: _getTileSubdomains(),
                   userAgentPackageName: 'com.ravanagis.pro',
